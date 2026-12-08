@@ -1,0 +1,648 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "RentSun TRON Energy Rental API",
+    "version": "1.0.0",
+    "description": "REST API v1 for renting 1-hour TRON Energy allocations (10,000 to 3,000,000 Energy) from a prepaid TRX balance using integer SUN accounting (1 TRX = 1,000,000 SUN), per-order max_price_trx price ceilings, Idempotency-Key timeout recovery, and a 60-second confirmation deadline (releasing unconfirmed holds as order_confirmation_timeout on the next scheduled minute pass)."
+  },
+  "servers": [
+    {
+      "url": "https://api.rentsun.org/api/v1",
+      "description": "Authenticated customer REST API v1"
+    }
+  ],
+  "tags": [
+    { "name": "Account", "description": "TRX ledger balance, holds, and deposit addresses" },
+    { "name": "Pricing", "description": "Live authenticated quotes and public reference snapshot" },
+    { "name": "Orders", "description": "Idempotent 1-hour Energy order creation, 60-second confirmation deadline, and polling" }
+  ],
+  "paths": {
+    "/balance": {
+      "get": {
+        "tags": ["Account"],
+        "summary": "Get spendable TRX balance, holds, and deposit addresses in SUN",
+        "security": [{ "BearerApiKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Account balance in SUN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": ["balance_sun", "held_sun", "deposit_addresses", "currency"],
+                      "properties": {
+                        "balance_sun": { "type": "integer", "description": "Spendable balance in SUN (holds already subtracted)" },
+                        "held_sun": { "type": "integer", "description": "Positive SUN currently held for active orders" },
+                        "deposit_addresses": {
+                          "type": "array",
+                          "items": { "$ref": "#/components/schemas/TronAddress" }
+                        },
+                        "currency": { "type": "string", "const": "TRX" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/estimate/batch": {
+      "post": {
+        "tags": ["Pricing"],
+        "summary": "Estimate total (and optional per-transfer) USDT TRC-20 Energy & Bandwidth for 1–200 payouts via Multicall3",
+        "security": [{ "BearerApiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": ["sender", "recipients"],
+                    "properties": {
+                      "sender": { "$ref": "#/components/schemas/TronAddress" },
+                      "recipients": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 200,
+                        "items": { "$ref": "#/components/schemas/TronAddress" }
+                      },
+                      "include_items": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, include per-transfer items breakdown in the response"
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["sender", "transfers"],
+                    "properties": {
+                      "sender": { "$ref": "#/components/schemas/TronAddress" },
+                      "transfers": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 200,
+                        "items": {
+                          "type": "object",
+                          "required": ["recipient"],
+                          "properties": {
+                            "recipient": { "$ref": "#/components/schemas/TronAddress" },
+                            "amount": {
+                              "type": "string",
+                              "pattern": "^(?:0\\.(?:[1-9][0-9]{0,5}|0[1-9][0-9]{0,4}|00[1-9][0-9]{0,3}|000[1-9][0-9]{0,2}|0000[1-9][0-9]?|00000[1-9])|[1-9][0-9]{0,11}(?:\\.[0-9]{1,6})?)$",
+                              "description": "Positive USDT decimal string (up to 6 decimal places; leading/trailing whitespace is trimmed); defaults to 0.000001"
+                            }
+                          }
+                        }
+                      },
+                      "include_items": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, include per-transfer items breakdown in the response"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Batch Energy & Bandwidth estimate",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": { "$ref": "#/components/schemas/BatchEstimate" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "422": { "$ref": "#/components/responses/ValidationErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/price": {
+      "get": {
+        "tags": ["Pricing"],
+        "summary": "Check live 1-hour Energy quote",
+        "security": [{ "BearerApiKey": [] }],
+        "parameters": [
+          {
+            "name": "energy",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "integer", "minimum": 10000, "maximum": 3000000 }
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["1H"] }
+          },
+          {
+            "name": "address",
+            "in": "query",
+            "required": false,
+            "description": "Optional TRON Base58Check sender address receiving Energy; includes address activation state when passed",
+            "schema": { "$ref": "#/components/schemas/TronAddress" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live quote",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": { "$ref": "#/components/schemas/PriceQuote" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "422": { "$ref": "#/components/responses/ValidationErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/orders": {
+      "post": {
+        "tags": ["Orders"],
+        "summary": "Submit an idempotent 1-hour Energy rental order (60-second confirmation deadline; releases with order_confirmation_timeout on next minute pass if unconfirmed)",
+        "security": [{ "BearerApiKey": [] }],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "1-128 chars matching ^[a-zA-Z0-9._:-]{1,128}$ (takes precedence over out_trade_no when both are sent)",
+            "schema": { "type": "string", "pattern": "^[a-zA-Z0-9._:-]{1,128}$", "minLength": 1, "maxLength": 128 }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["address", "energy"],
+                "properties": {
+                  "address": { "$ref": "#/components/schemas/TronAddress" },
+                  "energy": { "type": "integer", "minimum": 10000, "maximum": 3000000 },
+                  "period": { "type": "string", "enum": ["1H"], "default": "1H" },
+                  "max_price_trx": {
+                    "type": "string",
+                    "maxLength": 30,
+                    "pattern": "^(?!0+(?:\\.0+)?$)\\d+(?:\\.\\d{1,6})?$",
+                    "description": "Optional strictly positive decimal TRX string with up to 6 fractional digits"
+                  },
+                  "out_trade_no": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9._:-]{1,128}$",
+                    "description": "Alternative to Idempotency-Key header"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Idempotent replay of an already-terminal order",
+            "headers": {
+              "Location": {
+                "schema": { "type": "string", "format": "uri" },
+                "description": "Order status URL (/api/v1/orders/{id})"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": { "$ref": "#/components/schemas/OrderCreateResult" }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Order queued or pending (including idempotent replay of queued/pending order)",
+            "headers": {
+              "Location": {
+                "schema": { "type": "string", "format": "uri" },
+                "description": "Order status URL (/api/v1/orders/{id})"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": { "$ref": "#/components/schemas/OrderCreateResult" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "402": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "409": { "$ref": "#/components/responses/PriceConflictResponse" },
+          "422": { "$ref": "#/components/responses/ValidationErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      },
+      "get": {
+        "tags": ["Orders"],
+        "summary": "List customer orders (newest first, 20 per page)",
+        "security": [{ "BearerApiKey": [] }],
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated order list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data", "meta"],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/EnergyOrder" }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": ["page", "last_page", "total"],
+                      "properties": {
+                        "page": { "type": "integer" },
+                        "last_page": { "type": "integer" },
+                        "total": { "type": "integer" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/orders/{id}": {
+      "get": {
+        "tags": ["Orders"],
+        "summary": "Fetch a single order status by UUID (terminal states: delivered, released including order_confirmation_timeout after 60s, or rejected)",
+        "security": [{ "BearerApiKey": [] }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": { "$ref": "#/components/schemas/EnergyOrder" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ErrorResponse" },
+          "403": { "$ref": "#/components/responses/ErrorResponse" },
+          "404": { "$ref": "#/components/responses/ErrorResponse" },
+          "422": { "$ref": "#/components/responses/ValidationErrorResponse" },
+          "429": { "$ref": "#/components/responses/ErrorResponse" },
+          "503": { "$ref": "#/components/responses/ErrorResponse" }
+        }
+      }
+    },
+    "/prices": {
+      "servers": [{ "url": "https://rentsun.org", "description": "Public RentSun storefront host" }],
+      "get": {
+        "tags": ["Pricing"],
+        "summary": "Public cached 1-hour reference prices (65,000 and 131,000 Energy, activated address)",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public reference price snapshot or fixed-tariff payload in integer SUN (updated_at and expires_at are null under fixed tariffs; always Cache-Control: no-store)",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always `no-store`",
+                "schema": { "type": "string", "const": "no-store" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data", "meta"],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "65000": { "type": ["integer", "null"] },
+                        "131000": { "type": ["integer", "null"] }
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": ["period", "unit", "sun_per_trx", "address_assumption", "updated_at", "expires_at", "trx_usd_micro", "trx_usd_expires_at", "network_energy_fee_sun", "network_energy_fee_updated_at", "network_energy_fee_expires_at"],
+                      "properties": {
+                        "period": { "type": "string", "const": "1H" },
+                        "unit": { "type": "string", "const": "SUN" },
+                        "sun_per_trx": { "type": "integer", "const": 1000000 },
+                        "address_assumption": { "type": "string", "const": "activated" },
+                        "updated_at": { "type": ["integer", "null"] },
+                        "expires_at": { "type": ["integer", "null"] },
+                        "trx_usd_micro": { "type": ["integer", "null"] },
+                        "trx_usd_expires_at": { "type": ["integer", "null"] },
+                        "network_energy_fee_sun": { "type": ["integer", "null"] },
+                        "network_energy_fee_updated_at": { "type": ["integer", "null"] },
+                        "network_energy_fee_expires_at": { "type": ["integer", "null"] }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded (20 requests/minute)"
+          },
+          "503": { "$ref": "#/components/responses/PublicCodeErrorResponse" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerApiKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Permanent API key (rs_...) created in Account -> API keys"
+      }
+    },
+    "schemas": {
+      "TronAddress": {
+        "type": "string",
+        "pattern": "^T[1-9A-HJ-NP-Za-km-z]{33}$",
+        "minLength": 34,
+        "maxLength": 34
+      },
+      "PriceQuote": {
+        "type": "object",
+        "required": ["period", "energy_amount", "price", "total_price", "addition"],
+        "properties": {
+          "period": { "type": "string", "const": "1H" },
+          "energy_amount": { "type": "integer" },
+          "price": { "type": "integer", "description": "Floor-divided unit price in SUN/Energy" },
+          "total_price": { "type": "integer", "description": "Exact total price in SUN; derive max_price_trx from this field" },
+          "addition": { "type": "integer", "description": "Remainder SUN (total_price - price * energy_amount)" }
+        }
+      },
+      "BatchEstimateItem": {
+        "type": "object",
+        "required": ["index", "recipient", "has_usdt", "energy_required", "bandwidth_required"],
+        "properties": {
+          "index": { "type": "integer", "minimum": 0 },
+          "recipient": { "$ref": "#/components/schemas/TronAddress" },
+          "has_usdt": { "type": "boolean" },
+          "energy_required": { "type": "integer", "minimum": 0 },
+          "bandwidth_required": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "BatchEstimate": {
+        "type": "object",
+        "required": [
+          "sender",
+          "transfers_count",
+          "unique_recipients_count",
+          "funded_transfers_count",
+          "empty_transfers_count",
+          "energy_required_total",
+          "energy_available",
+          "energy_deficit_total",
+          "max_order_energy",
+          "recommended_energy_chunks",
+          "energy_burn_sun",
+          "network_energy_fee_sun",
+          "usdt_energy_factor",
+          "bandwidth_required_total",
+          "bandwidth_available"
+        ],
+        "properties": {
+          "sender": { "$ref": "#/components/schemas/TronAddress" },
+          "transfers_count": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "unique_recipients_count": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "funded_transfers_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Transfers priced at the funded USDT tier assuming sequential successful execution (repeated initially-empty recipients count here after their first transfer)"
+          },
+          "empty_transfers_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Transfers priced at the empty USDT tier assuming sequential successful execution (repeated initially-empty recipients count here once on their first transfer)"
+          },
+          "energy_required_total": { "type": "integer", "minimum": 0 },
+          "energy_available": { "type": "integer", "minimum": 0 },
+          "energy_deficit_total": { "type": "integer", "minimum": 0 },
+          "max_order_energy": { "type": "integer", "const": 3000000 },
+          "recommended_energy_chunks": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 10000, "maximum": 3000000 }
+          },
+          "energy_burn_sun": { "type": "integer", "minimum": 0 },
+          "network_energy_fee_sun": { "type": "integer", "minimum": 0 },
+          "usdt_energy_factor": { "type": "integer", "minimum": 0 },
+          "bandwidth_required_total": { "type": "integer", "minimum": 0 },
+          "bandwidth_available": { "type": "integer", "minimum": 0 },
+          "items": {
+            "type": "array",
+            "description": "Per-transfer breakdown, returned only when include_items is true",
+            "items": { "$ref": "#/components/schemas/BatchEstimateItem" }
+          }
+        }
+      },
+      "EnergyOrder": {
+        "type": "object",
+        "required": ["id", "idempotency_key", "address", "energy", "period", "price_sun", "status", "error_code", "created_at"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "idempotency_key": { "type": "string" },
+          "address": { "$ref": "#/components/schemas/TronAddress" },
+          "energy": { "type": "integer" },
+          "period": { "type": "string", "const": "1H" },
+          "price_sun": { "type": "integer" },
+          "status": {
+            "type": "string",
+            "enum": ["queued", "pending", "delivered", "released", "rejected"],
+            "description": "queued/pending confirm within 60 seconds; unconfirmed holds release on next minute pass as released with error_code order_confirmation_timeout"
+          },
+          "error_code": { "type": ["string", "null"] },
+          "created_at": { "type": "string" }
+        }
+      },
+      "OrderCreateResult": {
+        "allOf": [
+          { "$ref": "#/components/schemas/EnergyOrder" },
+          {
+            "type": "object",
+            "required": ["repeated"],
+            "properties": {
+              "repeated": { "type": "boolean" }
+            }
+          }
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "responses": {
+      "ErrorResponse": {
+        "description": "Structured API error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["error"],
+              "properties": {
+                "error": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "PublicCodeErrorResponse": {
+        "description": "Public snapshot unavailable error (always Cache-Control: no-store)",
+        "headers": {
+          "Cache-Control": {
+            "description": "Always `no-store`",
+            "schema": { "type": "string", "const": "no-store" }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["error"],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": ["code"],
+                  "properties": {
+                    "code": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "PriceConflictResponse": {
+        "description": "Idempotency conflict, active lock retry, or price above max_price_trx",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["error"],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": ["code", "message"],
+                  "properties": {
+                    "code": { "type": "string" },
+                    "message": { "type": "string" },
+                    "price_sun": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ValidationErrorResponse": {
+        "description": "Validation failed",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["error", "errors"],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": ["code", "message"],
+                  "properties": {
+                    "code": { "type": "string", "const": "validation_failed" },
+                    "message": { "type": "string" }
+                  }
+                },
+                "errors": {
+                  "type": "object",
+                  "additionalProperties": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

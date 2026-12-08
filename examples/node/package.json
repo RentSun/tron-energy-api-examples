@@ -1,0 +1,10 @@
+{
+  "name": "rentsun-api-examples",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Node.js examples for the RentSun TRON Energy REST API v1",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
